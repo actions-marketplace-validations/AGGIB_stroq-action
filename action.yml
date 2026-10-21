@@ -1,0 +1,84 @@
+name: Stroq agent config check
+description: Fails a pull request that adds hooks, MCP servers, editor tasks or settings that an AI coding agent or editor runs by itself.
+author: AGGIB
+branding:
+  icon: shield
+  color: gray-dark
+
+inputs:
+  version:
+    description: The exact @stroq/cli version to run, for example 0.28.0. Never a range or "latest".
+    required: false
+    default: '0.28.0'
+  base:
+    description: The git revision to compare with. On a pull_request event the checkout is the merge commit, so HEAD^1 is the base.
+    required: false
+    default: 'HEAD^1'
+  fail-on:
+    description: '"new" fails on what this change adds or changes, "any" also on what was already there, "none" never fails.'
+    required: false
+    default: 'new'
+  path:
+    description: The folder of the checkout to check.
+    required: false
+    default: '.'
+
+outputs:
+  result:
+    description: '"pass" when nothing fails, "fail" when something does.'
+    value: ${{ steps.check.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: '22'
+
+    - id: check
+      shell: bash
+      # Every input reaches the script through the environment, never inside the script text.
+      env:
+        STROQ_VERSION: ${{ inputs.version }}
+        STROQ_BASE: ${{ inputs.base }}
+        STROQ_FAIL_ON: ${{ inputs.fail-on }}
+        STROQ_PATH: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+
+        if ! [[ "$STROQ_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::version must be an exact release such as 0.28.0"
+          exit 2
+        fi
+        case "$STROQ_FAIL_ON" in new | any | none) ;; *)
+          echo "::error::fail-on must be new, any or none"
+          exit 2 ;;
+        esac
+
+        target="$(cd "$GITHUB_WORKSPACE" && cd "$STROQ_PATH" && pwd -P)"
+
+        # npm reads the .npmrc of the folder it starts in and of every folder above it. A pull
+        # request can carry one that names another registry for @stroq, and then the check that
+        # runs would be one the pull request chose. So npm starts in a fresh folder outside the
+        # checkout, with a package.json of its own, an empty user config and the registry named.
+        work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/stroq-action.XXXXXX")"
+        printf '{}' > "$work/package.json"
+        : > "$work/npmrc"
+        cd "$work"
+
+        set +e
+        NPM_CONFIG_USERCONFIG="$work/npmrc" \
+        npm_config_ignore_scripts=true \
+        npm_config_registry=https://registry.npmjs.org/ \
+          npx --yes --no-workspaces "@stroq/cli@$STROQ_VERSION" inspect "$target" \
+            --changed-from "$STROQ_BASE" --format github --fail-on "$STROQ_FAIL_ON" \
+            >> "$GITHUB_STEP_SUMMARY"
+        code=$?
+        set -e
+
+        case "$code" in
+          0) echo "result=pass" >> "$GITHUB_OUTPUT" ;;
+          1) echo "result=fail" >> "$GITHUB_OUTPUT" ;;
+          *) echo "::error::stroq inspect could not finish (exit $code); see the log above" ;;
+        esac
+        exit "$code"
